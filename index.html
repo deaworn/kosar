@@ -29,6 +29,7 @@
 
   <div class="ptr" id="ptr" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg></div>
   <div class="keybanner" id="keyBanner" hidden role="region" aria-label="Gépi segéd kulcs"></div>
+  <p class="fx-rate" id="exchangeRate" hidden></p>
   <div id="list"></div>
   <div class="suggest" id="suggest" hidden></div>
 
@@ -100,7 +101,7 @@
     </div>
     <label id="edVarWrap" hidden>Kiszerelés<select id="edVariant"></select></label>
     <div class="row2">
-      <label>Saját ár (€)<input id="edPrice" inputmode="decimal" placeholder="pl. 1,29"></label>
+      <label><span id="edPriceLabel">Saját ár</span><input id="edPrice" inputmode="decimal"></label>
       <label>Bolt<input id="edStore" placeholder="pl. Aldi Süd"></label>
     </div>
     <label id="edListWrap" hidden>Lista
@@ -139,6 +140,7 @@
     <button type="button" class="mitem" id="mAccount"><b id="mAccountTitle">Bejelentkezés Google-lel</b><span id="mAccountSub">listák szinkronizálása az eszközeid között</span></button>
     <button type="button" class="mitem" id="mTheme"><b>Megjelenés</b><span id="mThemeSub"></span></button>
     <button type="button" class="mitem" id="mPlace"><b>Vásárlási hely</b><span id="mPlaceSub"></span></button>
+    <button type="button" class="mitem" id="mCurrency"><b>Pénznemek</b><span id="mCurrencySub"></span></button>
     <button type="button" class="mitem" id="mSortPref"><b>Rendezés (ár / bolt)</b><span id="mSortPrefSub"></span></button>
     <button type="button" class="mitem" id="mHistory"><b>Korábbi tételek</b><span>törölt tételek visszahívása egy koppintással</span></button>
     <button type="button" class="mitem" id="mImport"><b>Lista importálása</b><span>régi lista beillesztése vagy fájlból</span></button>
@@ -166,6 +168,24 @@
     <p class="note">Ha egy bolt ára nem köthető üzlethez, „Körzet nélkül” jelölést kap.</p>
     <div class="edbtns"><span class="grow"></span>
       <button class="ghost" id="placeCancel" type="button">Mégse</button>
+      <button class="primary" type="submit">Mentés</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="currencyDialog" aria-labelledby="currencyTitle">
+  <form id="currencyForm">
+    <h2 id="currencyTitle" tabindex="-1" autofocus>Pénznemek</h2>
+    <div class="th-section">
+      <div class="mode-switch currency-switch" role="group" aria-label="Árak megjelenítése">
+        <button type="button" class="mode-btn" data-currency-mode="both" aria-pressed="true">Mindkettő</button>
+        <button type="button" class="mode-btn" data-currency-mode="HUF" aria-pressed="false">Csak forint</button>
+        <button type="button" class="mode-btn" data-currency-mode="EUR" aria-pressed="false">Csak euró</button>
+      </div>
+    </div>
+    <p class="note">A választás a tételárakra és a listaösszegre érvényes.</p>
+    <div class="edbtns"><span class="grow"></span>
+      <button class="ghost" id="currencyCancel" type="button">Mégse</button>
       <button class="primary" type="submit">Mentés</button>
     </div>
   </form>

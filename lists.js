@@ -27,16 +27,16 @@ export function normalizeCount(val) {
 
 /**
  * Computes the estimated total price for a list of items.
- * Counts only unticked items (`!it.done`); if all items are ticked,
- * returns the full list total with `allDone: true`.
+ * By default it counts unticked items, or the whole list if everything is ticked.
+ * The full-list total can also include completed items at every stage.
  */
-export function listEstimate(listItems, priceOf) {
+export function listEstimate(listItems, priceOf, { includeCompleted = false } = {}) {
   if (!Array.isArray(listItems) || !listItems.length || typeof priceOf !== 'function') {
     return { total: 0, pricedCount: 0, missingCount: 0, allDone: false };
   }
   const unticked = listItems.filter((it) => it && !it.done);
   const allDone = unticked.length === 0;
-  const target = allDone ? listItems : unticked;
+  const target = includeCompleted || allDone ? listItems : unticked;
 
   let total = 0;
   let pricedCount = 0;

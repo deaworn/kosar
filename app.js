@@ -8,6 +8,8 @@ import { putPhoto, getPhoto, delPhoto, allPhotos, resizeImage, blobToDataUrl, da
 import * as scanner from './scanner.js';
 import * as ai from './ai.js';
 import { COUNTRIES, DEFAULT_PLACE, normalizePlace, placeKey, useItemPlace } from './shopping-place.js';
+import { readExchangeRate, refreshExchangeRate } from './exchange-rate.js';
+import { unpickedPriceRange } from './price-range.js';
 import { DEFAULT_SORT_PREF, normalizeSortPref, storesForPreference, sortPrefLabel } from './sort-pref.js';
 import { parseAiInput, isStandalone, isSafari, chooseKeyBanner, keyStatusText } from './ai-key.js';
 import { selectMissing } from './refresh.js';
@@ -446,24 +448,84 @@ function iconHtml(it) {
     '<span class="ico' + (p.own ? ' own' : '') + '">' + img + '</span></button>';
 }
 
-const forint = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 0 });
-const eur = (value, loc = shoppingPlace) => (loc && loc !== 'none' && COUNTRIES[loc.country]?.currency === 'HUF')
-  ? forint.format(value) + ' Ft'
-  : Number(value).toFixed(2).replace('.', ',') + ' €';
-function itemPrice(it) {
-  if (itemPlace(it) === 'none') return null;
-  if (it?.myPrice && Number.isFinite(Number(it.myPrice.value)) && Number(it.myPrice.value) > 0) {
-    return Number(it.myPrice.value);
+const forint = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 0, useGrouping: 'always' });
+const euro = new Intl.NumberFormat('hu-HU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: 'always' });
+const rateDate = new Intl.DateTimeFormat('hu-HU', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+const LS_PRICE_DISPLAY = 'bv.priceDisplay';
+const PRICE_DISPLAY_LABELS = { both: 'Forint és euró', HUF: 'Csak forint', EUR: 'Csak euró' };
+const normalizePriceDisplay = (value) => Object.hasOwn(PRICE_DISPLAY_LABELS, value) ? value : 'both';
+let rateStorage;
+try { rateStorage = window.localStorage; } catch { /* the rate can still be fetched */ }
+let priceDisplay = 'both';
+try { priceDisplay = normalizePriceDisplay(rateStorage?.getItem(LS_PRICE_DISPLAY)); } catch { /* default */ }
+let exchangeRate = readExchangeRate(rateStorage);
+let exchangeRequest = null;
+let exchangeRetry = null;
+const priceCurrency = (loc) => COUNTRIES[loc?.country]?.currency || 'EUR';
+const formatPrice = (value, currency) => currency === 'HUF' ? forint.format(value) + ' Ft' : euro.format(value) + ' €';
+const eur = (value, loc = shoppingPlace) => formatPrice(value, priceCurrency(loc));
+
+function formatPriceRange(min, max, currency) {
+  const formatter = currency === 'HUF' ? forint : euro;
+  const low = formatter.format(min), high = formatter.format(max);
+  return (low === high ? low : low + '–' + high) + (currency === 'HUF' ? ' Ft' : ' €');
+}
+
+function pricePairContent(min, max, currency) {
+  const original = '<span>' + esc(formatPriceRange(min, max, currency)) + '</span>';
+  if (!exchangeRate || priceDisplay === currency) return original;
+  const factor = currency === 'HUF' ? 1 / exchangeRate.rate : exchangeRate.rate;
+  const other = '≈ ' + formatPriceRange(min * factor, max * factor, currency === 'HUF' ? 'EUR' : 'HUF');
+  return priceDisplay === 'both'
+    ? original + '<span class="fx-other">' + esc(other) + '</span>'
+    : '<span>' + esc(other) + '</span>';
+}
+
+function pricePair(min, loc, max = min) {
+  const currency = priceCurrency(loc);
+  return '<span class="fx-pair" data-min="' + min + '" data-max="' + max + '" data-currency="' + currency + '">' +
+    pricePairContent(min, max, currency) + '</span>';
+}
+
+function updatePricePairs() {
+  for (const el of $('list').querySelectorAll('.fx-pair')) {
+    const { min, max, currency } = el.dataset;
+    el.innerHTML = pricePairContent(Number(min), Number(max), currency);
   }
-  const pv = chosenVariant(it);
-  if (pv && Number.isFinite(Number(pv.value)) && Number(pv.value) > 0) {
-    return Number(pv.value);
-  }
-  const op = it?.offer?.price;
-  if (op && Number.isFinite(Number(op.value)) && Number(op.value) > 0) {
-    return Number(op.value);
-  }
-  return null;
+  renderExchangeRate();
+}
+
+function renderExchangeRate() {
+  const line = $('exchangeRate');
+  line.hidden = !$('list').querySelector('.fx-pair:not([data-currency="' + priceDisplay + '"])');
+  line.textContent = exchangeRate
+    ? 'EKB-árfolyam · ' + rateDate.format(new Date(exchangeRate.date)) + ' · 1 € = ' + euro.format(exchangeRate.rate) + ' Ft'
+    : 'EKB-árfolyam átmenetileg nem elérhető. Az eredeti árak látszanak.';
+}
+
+function updateExchangeRate({ retry = true } = {}) {
+  if (!navigator.onLine || exchangeRequest) return;
+  clearTimeout(exchangeRetry);
+  exchangeRetry = null;
+  exchangeRequest = refreshExchangeRate(exchangeRate, { storage: rateStorage }).then((next) => {
+    if (next?.date === exchangeRate?.date && next?.rate === exchangeRate?.rate) return;
+    exchangeRate = next;
+    updatePricePairs();
+  }).finally(() => {
+    exchangeRequest = null;
+    if (!exchangeRate && retry) exchangeRetry = setTimeout(() => updateExchangeRate({ retry: false }), 5000);
+  });
+}
+
+function itemCost(it, loc) {
+  if (loc === 'none') return null;
+  const known = [it.myPrice, it.variant ? chosenVariant(it) : null, it.offer?.picked ? it.offer.price : null]
+    .find((entry) => Number.isFinite(Number(entry?.value)) && Number(entry.value) > 0);
+  if (known) return { min: Number(known.value), max: Number(known.value), price: known };
+  if (it.offer?.candidates?.length || it.offer?.variants?.length) return unpickedPriceRange(it, priceCurrency(loc));
+  const price = it.offer?.price;
+  const value = Number(price?.value);
+  return Number.isFinite(value) && value > 0 ? { min: value, max: value, price } : null;
 }
 // "Aldi Süd 1,29 € / 200 g (11-18)": store, price, unit and the day it was read from the shop page.
 // a shop price always says its unit, or that the shop did not show one (Tomi 11003); own prices keep theirs
@@ -473,30 +535,48 @@ function shopScope(p) {
     + (p.onlineAvailable === false ? ' \u00b7 Online nincs k\u00e9szleten' : '');
 }
 function priceText(p, own = false, loc = shoppingPlace) { return (p.store ? p.store + (p.online ? ' (online)' : '') + ' ' : '') + eur(p.value, loc) + (own ? (p.unit ? ' / ' + p.unit : '') : unitText(p.unit)) + (own ? '' : shopScope(p)) + (p.date ? ' (' + String(p.date).slice(5) + ')' : ''); }
+function rowPriceHtml(it, price, lp) {
+  const own = price === it.myPrice;
+  const count = normalizeCount(it.count);
+  const context = [
+    price.store ? price.store + (price.online ? ' (online)' : '') : '',
+    count > 1 && !own ? 'Egységár: ' + eur(price.value, lp) : '',
+    own ? price.unit : unitText(price.unit).replace(/^\s*[/·]\s*/, ''),
+    own ? '' : shopScope(price).replace(/^\s*·\s*/, ''),
+    !own && price.date ? '(' + String(price.date).slice(5) + ')' : '',
+  ].filter(Boolean).join(' · ');
+  return '<span class="price">' + pricePair(Number(price.value) * count, lp) + '</span>' +
+    (own ? ' <span class="tag">saját</span>' : '') +
+    (context ? ' <span class="note">' + esc(context) + '</span>' : '');
+}
 // the cheapest online pharmacy next to the main price, when it is another page (round 11)
 const pharmacyNote = (of) => of?.pharmacy && of.price && of.pharmacy.url !== of.price.url ? of.pharmacy : null;
-function metaHtml(it) {
+function metaHtml(it, cost) {
   const lp = itemPlace(it);
   if (lp === 'none') {
     const brand = it.brand || '';
     return brand ? '<div class="meta">' + esc(brand) + '</div>' : '';
   }
-  const cs = activeCandidates(it);
-  if (cs.length) return '';
+  const price = cost?.price;
   const parts = [];
   // a brand only when certain: typed, from the barcode/Claude, or from the verified store page
   const brand = it.brand || it.offer?.link?.brand || '';
   if (brand) parts.push(esc(brand));
-  // a pack size in use (Tomi's pick or his usual band) is the price; the number of sizes is a hint to pick
-  const pv = !it.myPrice && chosenVariant(it), nv = it.offer?.variants?.length || 0;
-  if (it.myPrice) parts.push('<span class="price">' + esc(priceText(it.myPrice, true, lp)) + '</span> <span class="tag">saját</span>');
-  else if (pv) parts.push('<span class="price">' + esc(shortName(pv.name, it.brand) + ': ' + priceText(pv, false, lp)) + '</span>');
-  else if (it.offer?.price) {
-    parts.push('<span class="price">' + esc(priceText(it.offer.price, false, lp)) + '</span>');
-    if (it.offer.picked && it.offer.price.base) parts.push('<span class="note">' + esc(it.offer.price.base) + '</span>');
+  // A chosen pack uses its price; unpicked offers are shown as a range.
+  const nv = it.offer?.variants?.length || 0;
+  if (price) {
+    if (price !== it.myPrice && price !== it.offer?.price && price.name) parts.push(esc(shortName(price.name, it.brand)));
+    parts.push(rowPriceHtml(it, price, lp));
+    if (price === it.offer?.price && it.offer.picked && price.base) parts.push('<span class="note">' + esc(price.base) + '</span>');
+  }
+  else if (cost) {
+    const count = normalizeCount(it.count);
+    parts.push('<span class="price-estimate"><span class="price">' + pricePair(cost.min * count, lp, cost.max * count) +
+      '</span><span class="note">Termék még nincs kiválasztva</span></span>');
   }
   else if (it.offer?.locationUnavailable) parts.push('<span class="noprice">Ehhez a helyhez m\u00e9g nincs ellen\u0151rz\u00f6tt \u00e1rforr\u00e1s.</span>');
-  else if (it.offer) parts.push('<span class="noprice">ár: nem találtam</span>');
+  else if (it.offer?.candidates?.length || it.offer?.variants?.length) parts.push('<span class="noprice">Nincs összehasonlítható ár</span>');
+  else if (it.hu || it.de) parts.push('<span class="noprice">Nincs ellenőrzött ár</span>');
   // Tomi's REWE price stays the main one; a cheaper verified shop is a note next to it
   if (!it.myPrice && it.offer?.price && it.offer?.alt) parts.push('<span class="note">olcsóbb: ' + esc(it.offer.alt.store + ' ' + eur(it.offer.alt.value, lp)) + '</span>');
   if (!it.myPrice && nv > 1) parts.push('<span class="note">' + nv + ' kiszerelés, koppints a választáshoz</span>');
@@ -604,7 +684,7 @@ function toggleChooser(id) {
   }
 }
 
-function rowHtml(it) {
+function rowHtml(it, cost) {
   const lp = itemPlace(it);
   const av = it.enrich?.autoVals || {};
   // Dictionary translations are reliable ("auto"); machine translations are a guess ("tipp?").
@@ -628,7 +708,7 @@ function rowHtml(it) {
     '<span class="names"><div class="hu">' + (it.hu || it.de ? esc(it.hu || it.de) + autoTag(it.hu ? 'hu' : 'de')
       : it.recog === 'failed' ? '<span class="est">Nem ismertem fel: koppints, írd be</span>' : '<span class="est">Felismerésre vár…</span>') + g + '</div>' +
     (it.hu && it.de && lp !== 'none' && lp.country !== 'hu' ? '<div class="de">' + esc(it.de) + autoTag('de') + '</div>' : '') +
-    (it.type ? '<div class="itype">' + esc(it.type) + '</div>' : '') + metaHtml(it) + '</span>' +
+    (it.type ? '<div class="itype">' + esc(it.type) + '</div>' : '') + metaHtml(it, cost) + '</span>' +
     (qtyText ? '<span class="qty">' + esc(qtyText) + '</span>' : '') + '</button>' +
     '<div class="stepper" role="group" aria-label="Darabszám">' +
     '<button type="button" class="step-btn" data-act="dec" aria-label="Kevesebb"' + (count <= 1 ? ' disabled' : '') + '>−</button>' +
@@ -702,11 +782,17 @@ function render() {
     const lTotal = lItems.length, lDone = lItems.filter((i) => i.done).length;
     const pct = lTotal ? Math.round((lDone / lTotal) * 100) : 0;
     const lp = listPlace(l);
-    const est = lp === 'none' ? { total: 0, pricedCount: 0, missingCount: 0, allDone: false } : listEstimate(lItems, itemPrice);
-    const estHtml = lp !== 'none' && est.pricedCount > 0
-      ? '<span class="lest' + (est.allDone ? ' done' : '') + '">~' + esc(eur(est.total, lp)) +
-        (est.missingCount > 0 ? '<span class="lest-miss"> · ' + est.missingCount + ' tétel ár nélkül</span>' : '') +
-        '</span>'
+    const costs = new Map(lItems.map((it) => [it.id, itemCost(it, lp)]));
+    const estimated = [...costs.values()].some((cost) => cost && !cost.price);
+    const est = lp === 'none' ? null : listEstimate(lItems, (it) => costs.get(it.id)?.min, { includeCompleted: true });
+    const max = estimated ? listEstimate(lItems, (it) => costs.get(it.id)?.max, { includeCompleted: true }).total : est?.total;
+    const totalLabel = estimated ? (est?.missingCount ? 'Árazott tételek becslése' : 'Becsült listaösszeg')
+      : (est?.missingCount ? 'Árazott tételek' : 'Lista összesen');
+    const estHtml = est && (est.pricedCount || est.missingCount)
+      ? '<div class="lest' + (est.allDone ? ' done' : '') + '">' +
+        (est.pricedCount ? '<span class="lest-label">' + totalLabel + '</span>' + pricePair(est.total, lp, max) : '') +
+        (est.missingCount ? '<span class="lest-miss">' + est.missingCount + ' tételhez nincs ár</span>' : '') +
+        '</div>'
       : '';
     const sorted = [...lItems].sort((a, b) => Number(!!a.done) - Number(!!b.done) || by(a, b));
     const preview = sorted.slice(0, 3).map((i) => i.hu || i.de).filter(Boolean);
@@ -727,7 +813,7 @@ function render() {
       ? 'Még nincs semmi a listán. Írd be lent, olvass be egy vonalkódot, vagy importáld a régi listát a ⋯ menüből.'
       : 'Ez a lista még üres.';
     const bodyHtml = lTotal
-      ? '<ul class="lcard-items">' + sorted.map((it) => '<li data-id="' + esc(it.id) + '">' + rowHtml(it) + '</li>').join('') + '</ul>'
+      ? '<ul class="lcard-items">' + sorted.map((it) => '<li data-id="' + esc(it.id) + '">' + rowHtml(it, costs.get(it.id)) + '</li>').join('') + '</ul>'
       : '<div class="lcard-empty">' + emptyMsg + '</div>';
     const addRowHtml = '<form class="lcard-add" data-list-add="' + esc(l.id) + '" autocomplete="off">' +
       '<input class="lcard-add-input" placeholder="Mit ide, a(z) ' + esc(l.name) + ' listába…" aria-label="Új tétel a(z) ' + esc(l.name) + ' listába" enterkeyhint="done">' +
@@ -749,7 +835,7 @@ function render() {
       '<div class="lcard-top"><span class="lcard-title">' + esc(l.name) + '</span>' +
       (lists.length > 1 ? '<span class="lcard-chev" aria-hidden="true">▾</span>' : '') + sharedBadge(l) + repeatBadge(l) + '</div>' +
       '<div class="lcard-prog"><div class="lbar" aria-hidden="true"><div class="lbar-fill" style="width:' + pct + '%"></div></div>' +
-      '<span class="lprog">' + lDone + '/' + lTotal + '</span>' + estHtml + '</div>' +
+      '<span class="lprog">' + lDone + '/' + lTotal + '</span></div>' + estHtml +
       '<div class="lcard-prev">' + esc(prevText) + '</div></button>' +
       '<button type="button" class="lmenubtn" data-list-act="menu" aria-label="' + esc(l.name) + ' menü">⋯</button>' +
       '</div>' +
@@ -764,6 +850,7 @@ function render() {
   newBtn.textContent = '+ Új lista';
   cards.appendChild(newBtn);
   listEl.appendChild(cards);
+  renderExchangeRate();
 
   $('tools').hidden = done === 0;
   $('storeWarn').hidden = storageOk;
@@ -1730,6 +1817,22 @@ $('list').addEventListener('submit', (e) => {
 // ---- editor -----------------------------------------------------------------
 // editing: an item id, or null with `draft` set for a new item from the scanner.
 let editing = null, draft = null, edPhoto = undefined; // edPhoto: Blob = new own photo, null = remove, undefined = unchanged
+function editorPriceInPlace(it, lp) {
+  if (!it || lp === 'none' || !it.offerPlace || it.offerPlace === placeKey(lp)) return it;
+  return it.offersByPlace?.[placeKey(lp)];
+}
+
+function showEditorPrice(it, lp) {
+  const price = editorPriceInPlace(it, lp);
+  $('edPriceLabel').textContent = lp === 'none' ? 'Saját ár' : 'Saját ár (' + (priceCurrency(lp) === 'HUF' ? 'Ft' : '€') + ')';
+  $('edPrice').value = price?.myPrice ? String(price.myPrice.value).replace('.', ',') : '';
+  $('edPrice').placeholder = lp !== 'none' && price?.offer?.price
+    ? eur(price.offer.price.value, lp) + ' (gép)'
+    : (priceCurrency(lp) === 'HUF' ? 'pl. 399' : 'pl. 1,29');
+  $('edPrice').setCustomValidity('');
+  $('edStore').value = price?.myPrice?.store || '';
+}
+
 function openEditor(id, d = null) {
   editing = id; draft = d; edPhoto = undefined;
   const it = id ? items[id] : { hu: '', de: '', qty: '', brand: '', group: 'kell', ...d };
@@ -1746,8 +1849,7 @@ function openEditor(id, d = null) {
   $('edVarWrap').hidden = vs.length < 2;
   $('edVariant').innerHTML = (cur ? '' : '<option value="">válassz…</option>') + vs.map((v) => '<option value="' + esc(v.name) + '"' + (cur && cur.name === v.name ? ' selected' : '') + '>' +
     esc(shortName(v.name, it.brand) + ' · ' + v.unit + ' · ' + eur(v.value, lp)) + '</option>').join('');
-  $('edPrice').value = it.myPrice ? String(it.myPrice.value).replace('.', ',') : ''; $('edStore').value = it.myPrice?.store || '';
-  $('edPrice').placeholder = lp !== 'none' && it.offer?.price ? eur(it.offer.price.value, lp) + ' (gép)' : 'pl. 1,29';
+  showEditorPrice(it, lp);
   $('edDelete').hidden = !id;
   const e = (id ? it.enrich : d?.enrich) || {}, lines = [];
   // old items may carry a search-page link from earlier versions: only an exact product (barcode) link is shown
@@ -1811,15 +1913,30 @@ for (const fid of ['edPhotoFile', 'edPhotoCamFile']) {
   });
 }
 $('edPhotoDel').addEventListener('click', () => { edPhoto = null; showEdPhoto(editing); });
-$('edForm').addEventListener('submit', async () => {
+$('edPrice').addEventListener('input', () => $('edPrice').setCustomValidity(''));
+$('edList').addEventListener('change', () => {
+  const it = items[editing];
+  const lp = listPlace(listById($('edList').value));
+  showEditorPrice(it, lp);
+  $('edVarWrap').hidden = lp === 'none' || $('edList').value !== it?.list || (it?.offer?.variants?.length || 0) < 2;
+});
+$('edForm').addEventListener('submit', async (e) => {
   const v = { hu: $('edHu').value.trim(), de: $('edDe').value.trim(), qty: $('edQty').value.trim(), brand: $('edBrand').value.trim(), group: $('edGroup').value,
     ...(!$('edListWrap').hidden ? { list: $('edList').value } : {}),
     ...(!$('edVarWrap').hidden ? { variant: $('edVariant').value } : {}) };
   // own price: always wins over the machine's ("saját"); an empty field removes it
   const targetLid = (!$('edListWrap').hidden ? $('edList').value : '') || (editing ? items[editing]?.list : targetListForAdd());
   const lp = listPlace(listById(targetLid));
-  const pv = Number($('edPrice').value.replace(',', '.').replace(/[^\d.]/g, ''));
-  const myPrice = pv > 0 && pv < (lp !== 'none' && lp.country === 'hu' ? 1000000 : 10000) ? { value: Math.round(pv * 100) / 100, store: $('edStore').value.trim().slice(0, 30), date: new Date().toISOString().slice(0, 10) } : null;
+  const raw = $('edPrice').value.trim();
+  const pv = Number(raw.replace(/[ \u00a0\u202f]/g, '').replace(',', '.'));
+  if (raw && (!/^(?:\d+|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?:[.,]\d{1,2})?$/.test(raw) ||
+      pv <= 0 || pv >= (priceCurrency(lp) === 'HUF' ? 1000000 : 10000))) {
+    e.preventDefault();
+    $('edPrice').setCustomValidity('Adj meg egy érvényes, pozitív árat, vagy hagyd üresen.');
+    $('edPrice').reportValidity();
+    return;
+  }
+  const myPrice = raw ? { value: pv, store: $('edStore').value.trim().slice(0, 30), date: new Date().toISOString().slice(0, 10) } : null;
   let id = editing;
   if (!id) { // new item from the scanner
     if (!v.hu && !v.de) { setStatus('Név nélkül nem mentettem.'); return; }
@@ -1833,8 +1950,10 @@ $('edForm').addEventListener('submit', async () => {
     const patch = {};
     for (const k of Object.keys(v)) if ((it[k] || '') !== v[k]) patch[k] = v[k];
     if (it.recog && it.recog !== 'done' && (v.hu || v.de)) patch.recog = 'done'; // named by hand: recognition not needed
-    const oldP = it.myPrice ? it.myPrice.value + '|' + it.myPrice.store : '', newP = myPrice ? myPrice.value + '|' + myPrice.store : '';
+    const oldPrice = editorPriceInPlace(it, lp)?.myPrice;
+    const oldP = oldPrice ? oldPrice.value + '|' + (oldPrice.store || '') : '', newP = myPrice ? myPrice.value + '|' + myPrice.store : '';
     if (oldP !== newP) patch.myPrice = myPrice;
+    if (patch.list && lp !== 'none') useItemPlace(it, lp);
     if (Object.keys(patch).length) { edit(id, patch); setStatus('Mentve: ' + (v.hu || v.de)); }
   }
   try {
@@ -2240,6 +2359,7 @@ function updateAccountMenuUi() {
 $('menuBtn').addEventListener('click', () => {
   updateAccountMenuUi();
   $('mPlaceSub').textContent = COUNTRIES[shoppingPlace.country].label + ' \u00b7 ' + shoppingPlace.place;
+  $('mCurrencySub').textContent = PRICE_DISPLAY_LABELS[priceDisplay];
   $('mSortPrefSub').textContent = sortPrefLabel(sortPref);
   $('mThemeSub').textContent = (themeMode === 'light' ? 'Világos' : 'Sötét') + ' · ' + (getAccent(themeAccent)?.name || '');
   $('mAiKeySub').textContent = keyStatusText(ai.configured());
@@ -2336,6 +2456,35 @@ $('placeForm').addEventListener('submit', event => {
   persist();
   kickOffers();
 });
+let currencyDraft = priceDisplay;
+const currencyChoices = $('currencyDialog').querySelectorAll('[data-currency-mode]');
+function showCurrencyDraft() {
+  for (const button of currencyChoices) {
+    button.setAttribute('aria-pressed', String(button.dataset.currencyMode === currencyDraft));
+  }
+}
+$('mCurrency').addEventListener('click', () => {
+  $('menu').close();
+  currencyDraft = priceDisplay;
+  showCurrencyDraft();
+  $('currencyDialog').showModal();
+});
+for (const button of currencyChoices) {
+  button.addEventListener('click', () => {
+    currencyDraft = normalizePriceDisplay(button.dataset.currencyMode);
+    showCurrencyDraft();
+  });
+}
+$('currencyCancel').addEventListener('click', () => $('currencyDialog').close());
+$('currencyForm').addEventListener('submit', (event) => {
+  event.preventDefault();
+  priceDisplay = currencyDraft;
+  try { rateStorage.setItem(LS_PRICE_DISPLAY, priceDisplay); }
+  catch { setStatus('A pénznembeállítás csak erre a megnyitásra érvényes.'); }
+  $('currencyDialog').close();
+  updatePricePairs();
+});
+
 let spDraftMode = 'price';
 function renderSortPrefDialog() {
   $('spModePrice').setAttribute('aria-pressed', String(spDraftMode !== 'store'));
@@ -3302,6 +3451,9 @@ function setStatus(t) { $('status').textContent = t || ''; clearTimeout(statusTi
 
 // ---- lifecycle ------------------------------------------------------------------
 window.addEventListener('online', () => { onlineSince = Date.now(); setNet(); initSharedLists(); ensureAccountSync().then((m) => m?.handleOnline()).catch(() => {}); kickEnrich(); kickRecognize(); kickOffers(); });
+window.addEventListener('online', updateExchangeRate);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) updateExchangeRate(); });
+setInterval(() => { if (!document.hidden) updateExchangeRate(); }, 30 * 60e3);
 window.addEventListener('offline', () => { setNet(); for (const l of lists) if (l.shareId) syncStates.set(l.shareId, 'offline'); render(); });
 window.addEventListener('hashchange', () => handleDeepLink()); // import link opened while the app is already open
 window.addEventListener('popstate', () => handleDeepLink());
@@ -3319,6 +3471,7 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 window.addEventListener('storage', (e) => {
+  if (e.key === LS_PRICE_DISPLAY) { priceDisplay = normalizePriceDisplay(e.newValue); updatePricePairs(); }
   if (e.key === LS_ITEMS) { try { items = JSON.parse(e.newValue || '{}'); } catch { /* keep */ } render(); }
   if (e.key === LS_LISTS) { try { const l = JSON.parse(e.newValue || 'null'); if (Array.isArray(l)) lists = migrateToLists(l, items); } catch { /* keep */ } render(); }
 });
@@ -3341,6 +3494,7 @@ function review(force = false) {
 setInterval(() => { if (!document.hidden) review(); }, 5 * 60e3);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) review(); });
 render(); setNet(); handleDeepLink(); renderKeyBanners(); initSharedLists(); if (FIREBASE_CONFIG && navigator.onLine) ensureAccountSync().catch(() => {});
+updateExchangeRate();
 maybeOpenShoppingPlaceAfterDeepLink();
 // A shared list arriving on a fresh phone asks first; the place question follows once it is answered.
 $('shareConfirm').addEventListener('close', () => { consumePendingDeepLinkUrl(); maybeOpenShoppingPlaceAfterDeepLink(); });
@@ -3355,7 +3509,7 @@ if ('serviceWorker' in navigator) {
   let reloaded = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || reloaded) return;
-    if (joinLoading || pendingDeepLinkCleanUrl || $('editor').open || $('brandSheet').open || $('importer').open || $('scanner').open || $('photoSheet').open || $('aiKeyDialog').open || $('listDialog').open || $('listMenu').open || $('themeDialog').open || $('sortPrefDialog').open || $('shareConfirm').open || $('joinConfirm').open || $('inAppGate').open) return; // never lose an open form or pending deep link
+    if (joinLoading || pendingDeepLinkCleanUrl || $('editor').open || $('brandSheet').open || $('importer').open || $('scanner').open || $('photoSheet').open || $('aiKeyDialog').open || $('listDialog').open || $('listMenu').open || $('themeDialog').open || $('currencyDialog').open || $('sortPrefDialog').open || $('shareConfirm').open || $('joinConfirm').open || $('inAppGate').open) return; // never lose an open form or pending deep link
     reloaded = true; location.reload();
   });
   navigator.serviceWorker.register('sw.js').catch(() => {});
