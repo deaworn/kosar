@@ -19,6 +19,31 @@ function parseQuantity(text) {
   return { kind, size };
 }
 
+function quantityCost(value, requested, rawUnit, fallbackUnit, name) {
+  const unit = String(rawUnit || '').trim();
+  const perUnit = unit.match(perUnitPattern);
+  const pack = parseQuantity(perUnit?.[1] || unit)
+    ?? parseQuantity(packFromText(unit) || fallbackUnit)
+    ?? parseQuantity(packFromText(name));
+  if (!pack || pack.kind !== requested.kind) return null;
+
+  // A bare "/ kg" price describes a measured amount. Sized packs are sold whole.
+  const factor = requested.size / pack.size;
+  const packs = perUnit ? factor : Math.ceil(factor - Number.EPSILON * factor);
+  const total = Math.round((value * packs + Number.EPSILON) * 100) / 100;
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+// One requested quantity. The row count is applied by the display and list total.
+export function pickedOfferCost(item) {
+  const price = item.offer?.price;
+  const value = Number(price?.value);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const requested = parseQuantity(item.qty);
+  if (!requested) return value;
+  return quantityCost(value, requested, price.unit, null, item.offer.link?.name) ?? value;
+}
+
 function offerCost(raw, group, requested, currency) {
   if (!raw || typeof raw !== 'object') return null;
   const price = raw.price;
@@ -36,19 +61,8 @@ function offerCost(raw, group, requested, currency) {
   if (!candidate || !Number.isFinite(candidate.price) || candidate.price <= 0) return null;
   if (!requested) return candidate.price;
 
-  const unit = String(price?.unit || raw.unit || group?.price?.unit || group?.unit || '').trim();
-  const perUnit = unit.match(perUnitPattern);
-  const pack = parseQuantity(perUnit?.[1] || unit)
-    ?? parseQuantity(packFromText(unit) || candidate.unit)
-    ?? parseQuantity(packFromText(candidate.name));
-  if (!pack || pack.kind !== requested.kind) return null;
-
-  // A bare "/ kg" price describes a measured amount. With a sized pack,
-  // buying a fraction of the pack could underestimate the checkout price.
-  const factor = requested.size / pack.size;
-  const packs = perUnit ? factor : Math.ceil(factor - Number.EPSILON * factor);
-  const total = Math.round((candidate.price * packs + Number.EPSILON) * 100) / 100;
-  return Number.isFinite(total) && total > 0 ? total : null;
+  const unit = price?.unit || raw.unit || group?.price?.unit || group?.unit;
+  return quantityCost(candidate.price, requested, unit, candidate.unit, candidate.name);
 }
 
 /**

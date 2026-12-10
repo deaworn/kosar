@@ -9,7 +9,7 @@ import * as scanner from './scanner.js';
 import * as ai from './ai.js';
 import { COUNTRIES, DEFAULT_PLACE, normalizePlace, placeKey, useItemPlace } from './shopping-place.js';
 import { readExchangeRate, refreshExchangeRate } from './exchange-rate.js';
-import { unpickedPriceRange } from './price-range.js';
+import * as priceRange from './price-range.js';
 import { DEFAULT_SORT_PREF, normalizeSortPref, storesForPreference, sortPrefLabel } from './sort-pref.js';
 import { parseAiInput, isStandalone, isSafari, chooseKeyBanner, keyStatusText } from './ai-key.js';
 import { selectMissing } from './refresh.js';
@@ -519,10 +519,15 @@ function updateExchangeRate({ retry = true } = {}) {
 
 function itemCost(it, loc) {
   if (loc === 'none') return null;
-  const known = [it.myPrice, it.variant ? chosenVariant(it) : null, it.offer?.picked ? it.offer.price : null]
+  const picked = it.offer?.picked ? it.offer.price : null;
+  const known = [it.myPrice, it.variant ? chosenVariant(it) : null, picked]
     .find((entry) => Number.isFinite(Number(entry?.value)) && Number(entry.value) > 0);
-  if (known) return { min: Number(known.value), max: Number(known.value), price: known };
-  if (it.offer?.candidates?.length || it.offer?.variants?.length) return unpickedPriceRange(it, priceCurrency(loc));
+  if (known) {
+    // A cached v51 price module can still be present during an offline app update.
+    const value = (known === picked ? priceRange.pickedOfferCost?.(it) : null) ?? Number(known.value);
+    return { min: value, max: value, price: known };
+  }
+  if (it.offer?.candidates?.length || it.offer?.variants?.length) return priceRange.unpickedPriceRange(it, priceCurrency(loc));
   const price = it.offer?.price;
   const value = Number(price?.value);
   return Number.isFinite(value) && value > 0 ? { min: value, max: value, price } : null;
@@ -535,17 +540,18 @@ function shopScope(p) {
     + (p.onlineAvailable === false ? ' \u00b7 Online nincs k\u00e9szleten' : '');
 }
 function priceText(p, own = false, loc = shoppingPlace) { return (p.store ? p.store + (p.online ? ' (online)' : '') + ' ' : '') + eur(p.value, loc) + (own ? (p.unit ? ' / ' + p.unit : '') : unitText(p.unit)) + (own ? '' : shopScope(p)) + (p.date ? ' (' + String(p.date).slice(5) + ')' : ''); }
-function rowPriceHtml(it, price, lp) {
+function rowPriceHtml(it, cost, lp) {
+  const price = cost.price;
   const own = price === it.myPrice;
   const count = normalizeCount(it.count);
   const context = [
     price.store ? price.store + (price.online ? ' (online)' : '') : '',
-    count > 1 && !own ? 'Egységár: ' + eur(price.value, lp) : '',
+    !own && (count > 1 || cost.min !== Number(price.value)) ? 'Egységár: ' + eur(price.value, lp) : '',
     own ? price.unit : unitText(price.unit).replace(/^\s*[/·]\s*/, ''),
     own ? '' : shopScope(price).replace(/^\s*·\s*/, ''),
     !own && price.date ? '(' + String(price.date).slice(5) + ')' : '',
   ].filter(Boolean).join(' · ');
-  return '<span class="price">' + pricePair(Number(price.value) * count, lp) + '</span>' +
+  return '<span class="price">' + pricePair(cost.min * count, lp) + '</span>' +
     (own ? ' <span class="tag">saját</span>' : '') +
     (context ? ' <span class="note">' + esc(context) + '</span>' : '');
 }
@@ -566,7 +572,7 @@ function metaHtml(it, cost) {
   const nv = it.offer?.variants?.length || 0;
   if (price) {
     if (price !== it.myPrice && price !== it.offer?.price && price.name) parts.push(esc(shortName(price.name, it.brand)));
-    parts.push(rowPriceHtml(it, price, lp));
+    parts.push(rowPriceHtml(it, cost, lp));
     if (price === it.offer?.price && it.offer.picked && price.base) parts.push('<span class="note">' + esc(price.base) + '</span>');
   }
   else if (cost) {
@@ -1654,7 +1660,7 @@ function renderSuggest(inp = getActiveAddInput()) {
 function suggest(inp = getActiveAddInput()) {
   if (!inp) return;
   const lp = activeAddPlace();
-  if (lp !== 'none' && lp.country === 'hu' && inp.value.trim().length >= 3) void loadHuCatalog();
+  if (lp !== 'none' && lp.country === 'hu' && inp.value.trim().length >= 2) void loadHuCatalog();
   typingCands.input(inp.value);
   renderSuggest(inp);
 }
