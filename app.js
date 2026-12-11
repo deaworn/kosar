@@ -2090,6 +2090,7 @@ $('scanner').addEventListener('close', () => { scan?.stop(); scan = null; });
 const RECOG_RETRY_MS = 50000;
 const RECOG_TIMEOUT_MS = 170000;
 let recognizing = false;
+let recognitionReady = false;
 
 function needsPhotoRecovery(it) {
   // Before v53, recognized photos did not record a name source.
@@ -2123,8 +2124,29 @@ async function withRecognitionTimeout(work, ms = RECOG_TIMEOUT_MS) {
 
 const needsRecog = (it) => navigator.onLine && (needsPhotoRecovery(it) ||
   (it.recog === 'pending' && !it.hu && !it.de && it.nameSource !== 'manual' && Date.now() - (it.recogTry || 0) > (it.recogTry ? RECOG_RETRY_MS : 0)));
+// Explicit pull-to-refresh retries local photos, but never replaces a name or
+// interrupts an active attempt. The AI client still enforces its own backoff.
+function retryPhotosFromRefresh() {
+  if (!recognitionReady || !navigator.onLine || recognizing) return null;
+  const now = Date.now();
+  let eligible = false;
+  for (const it of Object.values(items)) {
+    if (it.hu || it.de || it.nameSource === 'manual') continue;
+    if (!needsPhotoRecovery(it) && it.recog !== 'pending' && it.recog !== 'failed') continue;
+    const photo = it.photo && photoUrls[it.id] && ai.configured() && !it.aiDone;
+    const barcode = it.barcode && !it.offDone;
+    if ((!photo && !barcode) || (it.recogTry && now - it.recogTry < 3000)) continue;
+    if (!needsPhotoRecovery(it)) it.recog = 'pending';
+    it.recogTry = 0;
+    delete it.recogError;
+    eligible = true;
+  }
+  if (!eligible) return null;
+  persist(); render();
+  return kickRecognize();
+}
 async function kickRecognize() {
-  if (recognizing) return;
+  if (!recognitionReady || recognizing) return;
   recognizing = true; setNet();
   try {
     for (;;) {
@@ -2289,10 +2311,15 @@ function spin(on) {
 }
 function refreshMissing() {
   spinUntil = Date.now() + SPIN_MIN_MS; spin(true);
+  const photoWork = retryPhotosFromRefresh();
   if (refreshRun) return;
   if (!navigator.onLine) { spin(false); return; } // the header dot already says offline
   const { todo } = selectMissing(items, pics);
-  if (!todo.length) { spin(false); return; }
+  if (!todo.length) {
+    if (photoWork) void photoWork.then(() => { if (!refreshRun) spin(false); }, () => { if (!refreshRun) spin(false); });
+    else spin(false);
+    return;
+  }
   const now = Date.now();
   for (const t of todo) {
     const it = items[t.id];
@@ -3620,7 +3647,7 @@ maybeOpenShoppingPlaceAfterDeepLink();
 $('shareConfirm').addEventListener('close', () => { consumePendingDeepLinkUrl(); maybeOpenShoppingPlaceAfterDeepLink(); });
 $('joinConfirm').addEventListener('close', () => { consumePendingDeepLinkUrl(); maybeOpenShoppingPlaceAfterDeepLink(); });
 $('inAppGate').addEventListener('close', () => { if (!inAppBypassed) maybeOpenShoppingPlaceAfterDeepLink(); });
-loadDurable().then(() => { kickEnrich(); return loadPhotos(); }).then(() => { takeShared(); kickRecognize(); review(true); });
+loadDurable().then(() => { kickEnrich(); return loadPhotos(); }).then(() => { recognitionReady = true; takeShared(); kickRecognize(); review(true); });
 
 if ('serviceWorker' in navigator) {
   // A new version takes over in the background; reload once so the whole page is
