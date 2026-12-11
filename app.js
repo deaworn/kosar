@@ -2086,6 +2086,11 @@ const RECOG_RETRY_MS = 50000;
 const RECOG_TIMEOUT_MS = 170000;
 let recognizing = false;
 
+function needsPhotoRecovery(it) {
+  // Before v53, recognized photos did not record a name source.
+  return it.recog === 'done' && it.photo && !it.hu && !it.de && it.nameSource !== 'manual';
+}
+
 function recognitionMessage(it) {
   let reason = 'Felismerésre vár…';
   if (!navigator.onLine) reason = 'Nincs internet';
@@ -2094,6 +2099,8 @@ function recognitionMessage(it) {
   else if (it.photo && !ai.configured() && (!it.barcode || it.offDone)) {
     reason = 'Nincs képfelismerési kulcs';
   }
+  else if (needsPhotoRecovery(it)) reason = 'A felismert név hiányzik, újrapróbáljuk';
+  else if (it.recog === 'done') reason = 'A felismert név hiányzik';
   return reason + ' Koppints, írd be a nevet.';
 }
 
@@ -2109,7 +2116,8 @@ async function withRecognitionTimeout(work, ms = RECOG_TIMEOUT_MS) {
   } finally { clearTimeout(timer); }
 }
 
-const needsRecog = (it) => it.recog === 'pending' && !it.hu && !it.de && navigator.onLine && Date.now() - (it.recogTry || 0) > (it.recogTry ? RECOG_RETRY_MS : 0);
+const needsRecog = (it) => navigator.onLine && (needsPhotoRecovery(it) ||
+  (it.recog === 'pending' && !it.hu && !it.de && Date.now() - (it.recogTry || 0) > (it.recogTry ? RECOG_RETRY_MS : 0)));
 async function kickRecognize() {
   if (recognizing) return;
   recognizing = true; setNet();
@@ -2117,9 +2125,16 @@ async function kickRecognize() {
     for (;;) {
       const it = Object.values(items).filter(needsRecog).sort((a, b) => (b.order || 0) - (a.order || 0))[0];
       if (!it) break;
+      if (needsPhotoRecovery(it)) {
+        it.recog = 'pending';
+        delete it.recogError;
+        delete it.aiDone;
+        delete it.offDone;
+      }
       it.recogTry = Date.now(); persist();
       const patch = {};
       let error = '';
+      let missingPhoto = false;
       if (it.barcode && !it.offDone) {
         try {
           const p = await withRecognitionTimeout(() => lookupBarcode(it.barcode), 15000);
@@ -2144,7 +2159,7 @@ async function kickRecognize() {
           try {
             const res = await withRecognitionTimeout(async () => {
               const blob = await getPhoto(it.id);
-              if (!blob) throw new Error('missing photo');
+              if (!blob) throw new DOMException('Nincs helyi fotó', 'NotFoundError');
               return ai.recognize(await blobToDataUrl(await resizeImage(blob, 1024)));
             });
             if (res) {
@@ -2162,7 +2177,9 @@ async function kickRecognize() {
               error = 'A képfelismerő nem válaszolt vagy nem érhető el';
             }
           } catch (e) {
-            error = e?.name === 'TimeoutError' ? 'A képfelismerés ideje lejárt' : 'A fotót nem sikerült feldolgozni';
+            missingPhoto = e?.name === 'NotFoundError';
+            if (missingPhoto) error = error ? 'A helyi fotó hiányzik. ' + error : 'A helyi fotó hiányzik';
+            else error = e?.name === 'TimeoutError' ? 'A képfelismerés ideje lejárt' : 'A fotót nem sikerült feldolgozni';
           }
         }
       }
@@ -2178,8 +2195,10 @@ async function kickRecognize() {
         queueItemSync(it, { nameOnly: true });
       } else {
         it.recogError = error || 'Nem sikerült felismerni';
-        if (it.aiDone && (!it.barcode || it.offDone)) it.recog = 'failed';
-        else if (patch.barcode) it.recogTry = 0;
+        const canRetryBarcode = it.barcode && !it.offDone;
+        if ((missingPhoto || it.aiDone) && !canRetryBarcode) it.recog = 'failed';
+        // Long requests can outlast the retry interval, so count from completion.
+        it.recogTry = patch.barcode ? 0 : Date.now();
       }
       persist(); render(); kickEnrich(); kickOffers();
     }
@@ -2962,6 +2981,7 @@ async function flushPendingSync(shareId) {
 function applyRemoteSnapshot(list, snapshot) {
   if (!list || !snapshot) return;
   let changed = false;
+  let recoverPhoto = false;
   if (snapshot.meta && typeof snapshot.meta === 'object') {
     const nextName = typeof snapshot.meta.name === 'string' && snapshot.meta.name.trim()
       ? snapshot.meta.name.trim().slice(0, 80) : list.name;
@@ -3013,6 +3033,7 @@ function applyRemoteSnapshot(list, snapshot) {
         (existing.updatedBy || '') === win.updatedBy && existing.list === list.id;
       if (!same) {
         Object.assign(existing, win, { list: list.id, nameSource: win.nameSource });
+        if (needsPhotoRecovery(existing)) recoverPhoto = true;
         changed = true;
       }
     } else {
@@ -3033,6 +3054,7 @@ function applyRemoteSnapshot(list, snapshot) {
     persist();
     render();
     kickEnrich();
+    if (recoverPhoto) kickRecognize();
   } else {
     render();
   }
