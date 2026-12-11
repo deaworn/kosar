@@ -52,6 +52,7 @@ export function normalizeSharedItem(raw, fallback = {}) {
     id: raw.id.trim().slice(0, 64),
     hu: cleanStr(raw.hu, 120),
     de: cleanStr(raw.de, 120),
+    ...(raw.nameSource === 'manual' || raw.nameSource === 'automatic' ? { nameSource: raw.nameSource } : {}),
     qty: cleanStr(raw.qty, 40),
     brand: cleanStr(raw.brand, 60),
     type: cleanStr(raw.type, 80),
@@ -90,7 +91,29 @@ export function mergeItem(localItem, remoteItem) {
   const b = normalizeSharedItem(remoteItem);
   if (!a) return b;
   if (!b) return a;
-  return compareVersion(b.updatedAt, b.updatedBy, a.updatedAt, a.updatedBy) > 0 ? b : a;
+  const latest = compareVersion(b.updatedAt, b.updatedBy, a.updatedAt, a.updatedBy) > 0 ? b : a;
+  const other = latest === a ? b : a;
+  const named = other.hu || other.de;
+  const knownManual = other.nameSource === 'manual' && latest.nameSource !== 'manual';
+  const legacyName = latest.nameSource === 'automatic' && other.nameSource !== 'automatic';
+  if (named && (knownManual || legacyName)) {
+    // Keep the latest version for all fields except the explicitly chosen name.
+    return { ...latest, hu: other.hu, de: other.de, nameSource: 'manual' };
+  }
+  if (!(latest.hu || latest.de) && latest.nameSource !== 'manual' && other.nameSource === 'automatic') {
+    return applyNamePatch(latest, other);
+  }
+  return latest;
+}
+
+// A name patch leaves the shopping-list row version unchanged.
+export function applyNamePatch(item, name) {
+  if (!item || item.hu || item.de || item.nameSource === 'manual' || !name) return item;
+  const nameSource = name.nameSource === 'manual' ? 'manual' : 'automatic';
+  if (nameSource === 'manual' && item.nameSource) return item;
+  const hu = cleanStr(name.hu, 120);
+  const de = cleanStr(name.de, 120);
+  return hu || de ? { ...item, hu, de, nameSource } : item;
 }
 
 /**

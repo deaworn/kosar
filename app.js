@@ -26,7 +26,7 @@ import { FIREBASE_CONFIG } from './sync/config.js';
 import { createFirebaseProvider } from './sync/firebase-provider.js';
 import { createAccountSyncManager, createFirebaseAccountProvider } from './sync/account-sync.js';
 import { isValidShareId } from './sync/provider.js';
-import { mergeSharedState, normalizeSharedItem } from './sync/merge.js';
+import { applyNamePatch, mergeSharedState, normalizeSharedItem } from './sync/merge.js';
 import { WORD_EXCLUSIONS, candidatesToProducts, enrichProductsWithCandidates, foldHu, groupProductsByBrand, matchCatalogProducts, searchBrandSheetCatalog } from './brand-chooser.js';
 import { reorderOrMoveItem } from './drag-order.js';
 import { parseDeepLink, buildDeepLink, stripDeepLinkFromUrl, detectInAppBrowser, inAppBrowserHint } from './deep-link.js';
@@ -293,6 +293,7 @@ function edit(id, patch) {
   const lp = listPlace(listById(targetLid));
   const it = items[id] || (items[id] = { id, list: targetLid, ...(lp !== 'none' ? { offerPlace: placeKey(lp) } : {}) });
   Object.assign(it, patch);
+  if (Object.hasOwn(patch, 'hu') || Object.hasOwn(patch, 'de')) it.nameSource = 'manual';
   if (prevListId && patch.list && prevListId !== patch.list) {
     queueDeleteSync(prevListId, id);
   }
@@ -712,7 +713,7 @@ function rowHtml(it, cost) {
     '<button type="button" class="body" data-act="edit">' +
     // Without a Hungarian name (e.g. a scanned product) the German name is the title.
     '<span class="names"><div class="hu">' + (it.hu || it.de ? esc(it.hu || it.de) + autoTag(it.hu ? 'hu' : 'de')
-      : it.recog === 'failed' ? '<span class="est">Nem ismertem fel: koppints, írd be</span>' : '<span class="est">Felismerésre vár…</span>') + g + '</div>' +
+      : '<span class="est">' + esc(recognitionMessage(it)) + '</span>') + g + '</div>' +
     (it.hu && it.de && lp !== 'none' && lp.country !== 'hu' ? '<div class="de">' + esc(it.de) + autoTag('de') + '</div>' : '') +
     (it.type ? '<div class="itype">' + esc(it.type) + '</div>' : '') + metaHtml(it, cost) + '</span>' +
     (qtyText ? '<span class="qty">' + esc(qtyText) + '</span>' : '') + '</button>' +
@@ -2082,7 +2083,32 @@ $('scanner').addEventListener('close', () => { scan?.stop(); scan = null; });
 
 // ---- recognition queue -------------------------------------------------------------
 const RECOG_RETRY_MS = 50000;
+const RECOG_TIMEOUT_MS = 170000;
 let recognizing = false;
+
+function recognitionMessage(it) {
+  let reason = 'Felismerésre vár…';
+  if (!navigator.onLine) reason = 'Nincs internet';
+  else if (it.recogError) reason = it.recogError;
+  else if (it.recog === 'failed') reason = 'Nem sikerült felismerni';
+  else if (it.photo && !ai.configured() && (!it.barcode || it.offDone)) {
+    reason = 'Nincs képfelismerési kulcs';
+  }
+  return reason + ' Koppints, írd be a nevet.';
+}
+
+async function withRecognitionTimeout(work, ms = RECOG_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      work(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new DOMException('Felismerés időtúllépés', 'TimeoutError')), ms);
+      })
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 const needsRecog = (it) => it.recog === 'pending' && !it.hu && !it.de && navigator.onLine && Date.now() - (it.recogTry || 0) > (it.recogTry ? RECOG_RETRY_MS : 0);
 async function kickRecognize() {
   if (recognizing) return;
@@ -2093,41 +2119,68 @@ async function kickRecognize() {
       if (!it) break;
       it.recogTry = Date.now(); persist();
       const patch = {};
-      // a) barcode -> Open Food Facts product (name, brand, product photo)
+      let error = '';
       if (it.barcode && !it.offDone) {
         try {
-          const p = await lookupBarcode(it.barcode);
+          const p = await withRecognitionTimeout(() => lookupBarcode(it.barcode), 15000);
           patch.offDone = true;
-          if (p) { if (p.name) patch.de = p.name; if (p.nameHu) patch.hu = p.nameHu; if (p.brand) patch.brand = p.brand; patch.recogSrc = 'Open Food Facts (vonalkód)'; }
-        } catch { /* network: retried later */ }
-      }
-      // b) Claude on the home machine: at most ONE successful call per item (quota)
-      let alts = null;
-      const blob = photoUrls[it.id] && !it.aiDone ? await getPhoto(it.id).catch(() => null) : null;
-      if (blob && ai.configured()) {
-        const res = await ai.recognize(await blobToDataUrl(await resizeImage(blob, 1024)));
-        if (res) {
-          patch.aiDone = true;
-          const [top, ...rest] = res.candidates || [];
-          if (top) {
-            if (!patch.hu && !it.hu) patch.hu = top.hu;
-            if (!patch.de && !it.de) patch.de = top.de;
-            if (!patch.brand && !it.brand && top.brand) patch.brand = top.brand;
-            patch.recogSrc = patch.recogSrc ? patch.recogSrc + ' + Claude' : 'Claude (gép)';
-            alts = rest.filter((c) => c.hu || c.de);
+          if (p) {
+            if (p.name) patch.de = p.name;
+            if (p.nameHu) patch.hu = p.nameHu;
+            if (p.brand) patch.brand = p.brand;
+            patch.recogSrc = 'Open Food Facts (vonalkód)';
           }
-          if (res.barcode && !it.barcode) { patch.barcode = res.barcode; patch.offDone = false; }
+          if (!patch.hu && !patch.de) error = 'A vonalkódhoz nincs terméknév';
+        } catch (e) {
+          error = e?.name === 'TimeoutError' ? 'A vonalkódkeresés ideje lejárt' : 'A vonalkódkeresés sikertelen';
         }
       }
-      const now = items[it.id];
-      if (!now) continue; // deleted meanwhile
-      if (now.hu || now.de) { delete patch.hu; delete patch.de; } // the user typed a name meanwhile: keep it
-      Object.assign(now, patch);
-      relabel(now); // the photo/barcode name may carry the brand
-      if (alts?.length) now.alts = alts;
-      if (now.hu || now.de) now.recog = 'done';
-      else if (now.aiDone && (!now.barcode || now.offDone)) now.recog = 'failed'; // Claude saw it, nothing else to try
-      else if (patch.barcode) now.recogTry = 0; // Claude read a barcode: look it up right away
+      let alts = null;
+      if (items[it.id] !== it || it.hu || it.de) continue;
+      if (it.photo && !it.aiDone) {
+        if (!ai.configured()) {
+          error = 'Nincs képfelismerési kulcs';
+        } else {
+          try {
+            const res = await withRecognitionTimeout(async () => {
+              const blob = await getPhoto(it.id);
+              if (!blob) throw new Error('missing photo');
+              return ai.recognize(await blobToDataUrl(await resizeImage(blob, 1024)));
+            });
+            if (res) {
+              patch.aiDone = true;
+              const [top, ...rest] = res.candidates || [];
+              if (top) {
+                if (!patch.hu) patch.hu = top.hu;
+                if (!patch.de) patch.de = top.de;
+                if (!patch.brand && !it.brand && top.brand) patch.brand = top.brand;
+                patch.recogSrc = patch.recogSrc ? patch.recogSrc + ' + Claude' : 'Claude (gép)';
+                alts = rest.filter((c) => c.hu || c.de);
+              }
+              if (res.barcode && !it.barcode) { patch.barcode = res.barcode; patch.offDone = false; }
+            } else {
+              error = 'A képfelismerő nem válaszolt vagy nem érhető el';
+            }
+          } catch (e) {
+            error = e?.name === 'TimeoutError' ? 'A képfelismerés ideje lejárt' : 'A fotót nem sikerült feldolgozni';
+          }
+        }
+      }
+      // A late response cannot overwrite a manual name or resurrect a deleted item.
+      if (items[it.id] !== it || it.hu || it.de) continue;
+      Object.assign(it, patch);
+      relabel(it);
+      if (alts?.length) it.alts = alts;
+      if (it.hu || it.de) {
+        it.recog = 'done';
+        it.nameSource = 'automatic';
+        delete it.recogError;
+        queueItemSync(it, { nameOnly: true });
+      } else {
+        it.recogError = error || 'Nem sikerült felismerni';
+        if (it.aiDone && (!it.barcode || it.offDone)) it.recog = 'failed';
+        else if (patch.barcode) it.recogTry = 0;
+      }
       persist(); render(); kickEnrich(); kickOffers();
     }
   } finally { recognizing = false; setNet(); }
@@ -2794,19 +2847,30 @@ async function ensureAccountSync() {
   return accountSync;
 }
 
-function queueItemSync(it) {
+function queueItemSync(it, { nameOnly = false } = {}) {
   if (!it || !it.id) return;
+  const l = findSharedList(it.list);
+  if (l && nameOnly) {
+    const bucket = ensurePendingBucket(l.shareId);
+    const name = { id: it.id, hu: it.hu || '', de: it.de || '', ...(it.nameSource === 'manual' ? { nameSource: 'manual' } : {}) };
+    const pending = bucket.names?.[it.id];
+    if (pending && pending.hu === name.hu && pending.de === name.de && pending.nameSource === name.nameSource) return;
+    (bucket.names ||= {})[it.id] = name;
+    savePendingSync();
+    scheduleSyncFlush(l.shareId);
+    return;
+  }
   const now = Date.now();
   it.updatedAt = now;
   it.updatedBy = deviceId;
   const rawList = lists.find((x) => x.id === it.list);
   accountSync.queueItem(it, rawList);
-  const l = findSharedList(it.list);
   if (!l) return;
   const norm = normalizeSharedItem(it, { updatedAt: now, updatedBy: deviceId });
   if (!norm) return;
   const bucket = ensurePendingBucket(l.shareId);
   bucket.upserts[it.id] = norm;
+  if (bucket.names) delete bucket.names[it.id];
   delete bucket.deletes[it.id];
   savePendingSync();
   scheduleSyncFlush(l.shareId);
@@ -2821,6 +2885,7 @@ function queueDeleteSync(listId, itemId) {
   const bucket = ensurePendingBucket(l.shareId);
   bucket.deletes[itemId] = { id: itemId, deletedAt: Date.now(), deletedBy: deviceId };
   delete bucket.upserts[itemId];
+  if (bucket.names) delete bucket.names[itemId];
   savePendingSync();
   scheduleSyncFlush(l.shareId);
 }
@@ -2846,7 +2911,7 @@ function scheduleSyncFlush(shareId) {
 
 async function flushPendingSync(shareId) {
   const bucket = pendingSync[shareId];
-  const hasWork = bucket && (bucket.meta || Object.keys(bucket.upserts || {}).length || Object.keys(bucket.deletes || {}).length);
+  const hasWork = bucket && (bucket.meta || Object.keys(bucket.upserts || {}).length || Object.keys(bucket.deletes || {}).length || Object.keys(bucket.names || {}).length);
   if (!hasWork) {
     syncStates.set(shareId, navigator.onLine && FIREBASE_CONFIG ? 'synced' : 'offline');
     return;
@@ -2859,6 +2924,7 @@ async function flushPendingSync(shareId) {
   const sentMeta = bucket.meta ? { ...bucket.meta } : null;
   const sentUpserts = Object.values(bucket.upserts || {});
   const sentDeletes = Object.values(bucket.deletes || {});
+  const sentNames = Object.values(bucket.names || {});
   syncStates.set(shareId, 'syncing');
   try {
     const prov = await ensureSyncProvider();
@@ -2867,6 +2933,7 @@ async function flushPendingSync(shareId) {
       ...(sentMeta ? { meta: sentMeta } : {}),
       upserts: sentUpserts,
       deletes: sentDeletes,
+      names: sentNames,
     });
     const cur = pendingSync[shareId];
     if (cur) {
@@ -2877,7 +2944,10 @@ async function flushPendingSync(shareId) {
       for (const d of sentDeletes) {
         if (cur.deletes?.[d.id]?.deletedAt === d.deletedAt) delete cur.deletes[d.id];
       }
-      if (!cur.meta && !Object.keys(cur.upserts || {}).length && !Object.keys(cur.deletes || {}).length) {
+      for (const name of sentNames) {
+        if (cur.names?.[name.id] === name) delete cur.names[name.id];
+      }
+      if (!cur.meta && !Object.keys(cur.upserts || {}).length && !Object.keys(cur.deletes || {}).length && !Object.keys(cur.names || {}).length) {
         delete pendingSync[shareId];
       }
       savePendingSync();
@@ -2927,16 +2997,22 @@ function applyRemoteSnapshot(list, snapshot) {
     { items: snapshot.items || {}, tombstones: snapshot.tombstones || {} },
   );
 
-  for (const [id, win] of Object.entries(merged.items)) {
+  for (const [id, mergedItem] of Object.entries(merged.items)) {
+    const win = applyNamePatch(mergedItem, bucket.names?.[id]);
     const existing = items[id];
+    const remote = snapshot.items?.[id];
+    if (existing?.nameSource === 'manual' && win.nameSource === 'manual' && (win.hu || win.de) &&
+        remote && !remote.nameSource && !remote.hu && !remote.de && !bucket.upserts?.[id]) {
+      queueItemSync({ id, list: list.id, hu: win.hu, de: win.de, nameSource: 'manual' }, { nameOnly: true });
+    }
     if (existing) {
-      const same = existing.hu === win.hu && existing.de === win.de && (existing.qty || '') === win.qty &&
+      const same = existing.hu === win.hu && existing.de === win.de && existing.nameSource === win.nameSource && (existing.qty || '') === win.qty &&
         (existing.brand || '') === win.brand && (existing.type || '') === win.type && (existing.group || 'kell') === win.group &&
         normalizeCount(existing.count) === win.count && Boolean(existing.done) === win.done &&
         (existing.order || 0) === win.order && (existing.updatedAt || 0) === win.updatedAt &&
         (existing.updatedBy || '') === win.updatedBy && existing.list === list.id;
       if (!same) {
-        Object.assign(existing, win, { list: list.id });
+        Object.assign(existing, win, { list: list.id, nameSource: win.nameSource });
         changed = true;
       }
     } else {
@@ -2964,7 +3040,7 @@ function applyRemoteSnapshot(list, snapshot) {
 
 async function subscribeSharedList(list) {
   if (!list || !list.shareId || !FIREBASE_CONFIG || !navigator.onLine) return;
-  if (syncUnsubs.has(list.shareId)) return;
+  if (syncUnsubs.has(list.shareId)) return flushPendingSync(list.shareId);
   try {
     const prov = await ensureSyncProvider();
     if (!prov) return;

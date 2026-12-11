@@ -3,7 +3,7 @@
 // app stays zero-build and completely offline-capable when sync is not used.
 
 import { generateShareId, isValidShareId } from './provider.js';
-import { normalizeSharedItem } from './merge.js';
+import { applyNamePatch, mergeSharedState, normalizeSharedItem, normalizeTombstone } from './merge.js';
 import { normalizeListPlace } from '../lists.js';
 
 const FIREBASE_VERSION = '13.2.0';
@@ -40,6 +40,7 @@ function sharedItemToDoc(item) {
   return {
     hu: item.hu || '',
     de: item.de || '',
+    ...(item.nameSource ? { nameSource: item.nameSource } : {}),
     qty: item.qty || '',
     brand: item.brand || '',
     type: item.type || '',
@@ -57,7 +58,7 @@ function sharedItemToDoc(item) {
  * Creates a Firestore-backed SyncProvider.
  * @returns {import('./provider.js').SyncProvider}
  */
-export function createFirebaseProvider() {
+export function createFirebaseProvider({ loadSdk = loadFirebaseSdk } = {}) {
   let sdk = null;
   let app = null;
   let auth = null;
@@ -90,7 +91,7 @@ export function createFirebaseProvider() {
       if (!config || typeof config !== 'object' || !config.projectId || !config.apiKey) {
         throw new Error('A közös lista még nincs beállítva.');
       }
-      sdk = await loadFirebaseSdk();
+      sdk = await loadSdk();
       const existing = sdk.appMod.getApps();
       app = existing.length ? existing[0] : sdk.appMod.initializeApp(config);
       auth = sdk.authMod.getAuth(app);
@@ -214,12 +215,9 @@ export function createFirebaseProvider() {
     async pushChanges(shareId, changes = {}) {
       if (!isValidShareId(shareId)) return;
       await ensureReady();
-      const { doc, writeBatch } = sdk.fsMod;
-      const batch = writeBatch(db);
-      let ops = 0;
-
+      const { doc, runTransaction } = sdk.fsMod;
+      const metaPatch = {};
       if (changes.meta && typeof changes.meta === 'object') {
-        const metaPatch = {};
         if (typeof changes.meta.name === 'string' && changes.meta.name.trim()) {
           metaPatch.name = changes.meta.name.trim().slice(0, 80);
         }
@@ -238,39 +236,62 @@ export function createFirebaseProvider() {
           else if (typeof sdk.fsMod.deleteField === 'function') metaPatch.place = sdk.fsMod.deleteField();
         }
         metaPatch.updatedAt = Number(changes.meta.updatedAt) || Date.now();
-        batch.set(doc(db, 'sharedLists', shareId), metaPatch, { merge: true });
-        ops++;
       }
 
+      const incomingItems = Object.create(null);
+      const incomingTombs = Object.create(null);
       for (const raw of changes.upserts || []) {
-        const norm = normalizeSharedItem(raw);
-        if (!norm) continue;
-        batch.set(doc(db, 'sharedLists', shareId, 'items', norm.id), sharedItemToDoc(norm));
-        ops++;
+        const item = normalizeSharedItem(raw);
+        if (item) incomingItems[item.id] = item;
       }
+      for (const raw of changes.deletes || []) {
+        if (!raw || typeof raw.id !== 'string' || !raw.id) continue;
+        const tomb = normalizeTombstone({ ...raw, deletedAt: Number(raw.deletedAt) || Date.now() });
+        if (tomb) incomingTombs[raw.id] = tomb;
+      }
+      const incomingNames = new Map((changes.names || [])
+        .filter((name) => typeof name?.id === 'string' && name.id.length > 0 && name.id.length <= 64)
+        .map((name) => [name.id, name]));
+      const ids = [...new Set([...Object.keys(incomingItems), ...Object.keys(incomingTombs), ...incomingNames.keys()])];
+      if (!ids.length && !Object.keys(metaPatch).length) return;
 
-      for (const del of changes.deletes || []) {
-        if (!del || typeof del.id !== 'string') continue;
-        batch.set(doc(db, 'sharedLists', shareId, 'items', del.id), {
-          hu: '',
-          de: '',
-          qty: '',
-          brand: '',
-          type: '',
-          group: 'kell',
-          count: 1,
-          done: false,
-          order: 0,
-          deleted: true,
-          updatedAt: Number(del.deletedAt) || Date.now(),
-          updatedBy: String(del.deletedBy || ''),
-        });
-        ops++;
-      }
-
-      if (ops > 0) {
-        await batch.commit();
-      }
+      await runTransaction(db, async (transaction) => {
+        const entries = await Promise.all(ids.map(async (id) => {
+          const ref = doc(db, 'sharedLists', shareId, 'items', id);
+          const snapshot = await transaction.get(ref);
+          return { id, ref, existing: docToSharedItem(id, snapshot.data()) };
+        }));
+        if (Object.keys(metaPatch).length) {
+          transaction.set(doc(db, 'sharedLists', shareId), metaPatch, { merge: true });
+        }
+        for (const { id, ref, existing } of entries) {
+          const name = incomingNames.get(id);
+          if (!incomingItems[id] && !incomingTombs[id]) {
+            const previous = existing?.item;
+            const named = applyNamePatch(previous, name);
+            if (named !== previous) {
+              transaction.set(ref, { hu: named.hu, de: named.de, nameSource: named.nameSource }, { merge: true });
+            }
+            continue;
+          }
+          const merged = mergeSharedState({
+            items: existing?.item ? { [id]: existing.item } : {},
+            tombstones: existing?.tombstone ? { [id]: existing.tombstone } : {},
+          }, {
+            items: incomingItems[id] ? { [id]: incomingItems[id] } : {},
+            tombstones: incomingTombs[id] ? { [id]: incomingTombs[id] } : {},
+          });
+          const item = applyNamePatch(merged.items[id], name);
+          const tomb = merged.tombstones[id];
+          if (item) transaction.set(ref, sharedItemToDoc(item));
+          else if (tomb) {
+            transaction.set(ref, {
+              ...sharedItemToDoc({ updatedAt: tomb.deletedAt, updatedBy: tomb.deletedBy, group: 'kell' }),
+              deleted: true,
+            });
+          }
+        }
+      });
     },
 
     async leave(shareId) {

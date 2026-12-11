@@ -76,18 +76,19 @@ async function call(path, body, timeoutMs) {
 }
 
 // Returns the result, or null when the helper is not configured, offline, or unreachable.
-async function safe(path, body, timeoutMs) {
+async function safe(path, body, timeoutMs, reportTimeout = false) {
   const now = Date.now();
   if (!cfg.token || !navigator.onLine || now < downUntil.all || now < (downUntil[path] || 0)) return null;
   try { const r = await call(path, body, timeoutMs); lastError = ''; return r; } catch (e) {
     const m = String(e.message || e).match(/http (\d+)/), code = m ? Number(m[1]) : 0;
     if (!code) downUntil.all = Date.now() + DOWN_MS.network;
     else downUntil[path] = Date.now() + (code >= 500 ? DOWN_MS.server : DOWN_MS.refused);
-    lastError = (code ? 'HTTP ' + code : 'nem érhető el') + ' (' + path.slice(1) + ')';
+    lastError = (e?.name === 'TimeoutError' ? 'időtúllépés' : code ? 'HTTP ' + code : 'nem érhető el') + ' (' + path.slice(1) + ')';
+    if (reportTimeout && e?.name === 'TimeoutError') throw e;
     return null;
   }
 }
-export const recognize = (dataUrl) => safe('/recognize', { image: dataUrl }, 75000);
+export const recognize = (dataUrl) => safe('/recognize', { image: dataUrl }, 75000, true);
 export const name = (hu, de) => safe('/name', { hu, de }, 55000);
 // one input field (Tomi 11205): the language is not known yet; the answer says it (lang: 'hu' | 'de')
 export const nameAny = (text) => safe('/name', { text }, 55000);
