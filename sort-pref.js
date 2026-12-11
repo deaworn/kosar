@@ -32,6 +32,17 @@ export function normalizeSortPref(value) {
   return { mode, store };
 }
 
+export function sortPrefForCountry(pref, country) {
+  const norm = normalizeSortPref(pref);
+  if (norm?.mode !== 'store') return { ...DEFAULT_SORT_PREF };
+  const stores = Object.hasOwn(KNOWN_STORES_BY_COUNTRY, country) ? KNOWN_STORES_BY_COUNTRY[country] : [];
+  const favorite = foldStore(norm.store);
+  if (!favorite) return { ...DEFAULT_SORT_PREF };
+  const store = stores.find((name) => foldStore(name) === favorite)
+    || stores.find((name) => foldStore(name).startsWith(favorite + ' '));
+  return store ? { mode: 'store', store } : { ...DEFAULT_SORT_PREF };
+}
+
 export function storeMatchesPref(storeName, favStore) {
   const a = foldStore(storeName);
   const b = foldStore(favStore);

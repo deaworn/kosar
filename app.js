@@ -10,7 +10,7 @@ import * as ai from './ai.js';
 import { COUNTRIES, DEFAULT_PLACE, normalizePlace, placeKey, useItemPlace } from './shopping-place.js';
 import { readExchangeRate, refreshExchangeRate } from './exchange-rate.js';
 import * as priceRange from './price-range.js';
-import { DEFAULT_SORT_PREF, normalizeSortPref, storesForPreference, sortPrefLabel } from './sort-pref.js';
+import { DEFAULT_SORT_PREF, normalizeSortPref, storesForPreference, sortPrefForCountry, sortPrefLabel } from './sort-pref.js';
 import { parseAiInput, isStandalone, isSafari, chooseKeyBanner, keyStatusText } from './ai-key.js';
 import { selectMissing } from './refresh.js';
 import { guessLang } from './lang.js';
@@ -69,6 +69,7 @@ try {
     if (parsed) sortPref = parsed;
   }
 } catch { /* default */ }
+const sortPrefAt = (place) => sortPrefForCountry(sortPref, place?.country);
 function saveSortPref(next) {
   const norm = normalizeSortPref(next);
   if (!norm) return false;
@@ -352,6 +353,7 @@ function restore(id) {
   const { deletedAt: _d, ...it } = h;
   const listId = it.list && lists.some((l) => l.id === it.list) ? it.list : targetListForAdd();
   items[id] = { ...it, list: listId, done: false, order: Date.now() };
+  delete items[id].recogTry;
   queueItemSync(items[id]);
   delete hist[id]; saveHistory(); persist(); render(); reveal(id);
   setStatus('Visszahívva: ' + (it.hu || it.de));
@@ -597,9 +599,9 @@ function metaHtml(it, cost) {
 
 const expandedChoosers = new Set();
 
-function chooserSummaryText(count, open) {
-  const modeLabel = sortPref.mode === 'store' && sortPref.store
-    ? sortPref.store + ' előre'
+function chooserSummaryText(count, open, pref) {
+  const modeLabel = pref.mode === 'store' && pref.store
+    ? pref.store + ' előre'
     : 'egységár szerint';
   return count + ' ajánlat (' + modeLabel + ') – ' + (open ? 'elrejtés' : 'koppints a választáshoz');
 }
@@ -639,16 +641,17 @@ function candidateCardHtml(c, idx, lp, pref, { attr = 'data-i', act = '', storeA
     '<span class="cprice">' + esc(eur(s.price, lp)) + '</span>' + addChip + '</button>';
 }
 
-function chooserListHtml(cs, lp) {
+function chooserListHtml(cs, lp, pref) {
   return '<div class="chooser" role="group" aria-label="Termékválasztó">' +
-    cs.map((c, i) => candidateCardHtml(c, i, lp, sortPref, { attr: 'data-i', act: 'pick' })).join('') +
+    cs.map((c, i) => candidateCardHtml(c, i, lp, pref, { attr: 'data-i', act: 'pick' })).join('') +
     '</div>';
 }
 
 function chooserHtml(it) {
   const lp = itemPlace(it);
   if (lp === 'none') return '';
-  const cs = activeCandidates(it, sortPref);
+  const pref = sortPrefAt(lp);
+  const cs = activeCandidates(it, pref);
   if (!cs.length) {
     expandedChoosers.delete(it.id);
     return '';
@@ -656,10 +659,10 @@ function chooserHtml(it) {
   const open = expandedChoosers.has(it.id);
   return '<div class="chooser-wrap' + (open ? '' : ' collapsed') + '">' +
     '<button type="button" class="chooser-toggle" data-act="toggle-chooser" aria-expanded="' + open + '">' +
-    '<span class="chooser-summary">' + esc(chooserSummaryText(cs.length, open)) + '</span>' +
+    '<span class="chooser-summary">' + esc(chooserSummaryText(cs.length, open, pref)) + '</span>' +
     '<span class="chooser-chev" aria-hidden="true">▾</span>' +
     '</button>' +
-    (open ? chooserListHtml(cs, lp) : '') +
+    (open ? chooserListHtml(cs, lp, pref) : '') +
     '</div>';
 }
 
@@ -668,7 +671,8 @@ function toggleChooser(id) {
   if (!it) return;
   const lp = itemPlace(it);
   if (lp === 'none') return;
-  const cs = activeCandidates(it, sortPref);
+  const pref = sortPrefAt(lp);
+  const cs = activeCandidates(it, pref);
   if (!cs.length) { expandedChoosers.delete(id); return; }
   const open = !expandedChoosers.has(id);
   if (open) expandedChoosers.add(id);
@@ -681,11 +685,11 @@ function toggleChooser(id) {
   if (btn) {
     btn.setAttribute('aria-expanded', String(open));
     const sum = btn.querySelector('.chooser-summary');
-    if (sum) sum.textContent = chooserSummaryText(cs.length, open);
+    if (sum) sum.textContent = chooserSummaryText(cs.length, open, pref);
   }
   const existing = wrap.querySelector('.chooser');
   if (open) {
-    if (!existing) wrap.insertAdjacentHTML('beforeend', chooserListHtml(cs, lp));
+    if (!existing) wrap.insertAdjacentHTML('beforeend', chooserListHtml(cs, lp, pref));
   } else if (existing) {
     existing.remove();
   }
@@ -902,10 +906,11 @@ $('list').addEventListener('click', (ev) => {
   else if (btn.dataset.act === 'zoom') openZoom(pics(it));
   else if (btn.dataset.act === 'toggle-chooser') toggleChooser(id);
   else if (btn.dataset.act === 'pick') {
-    const c = activeCandidates(it, sortPref)[Number(btn.dataset.i)];
+    const pref = sortPrefAt(itemPlace(it));
+    const c = activeCandidates(it, pref)[Number(btn.dataset.i)];
     const si = btn.dataset.si !== undefined ? Number(btn.dataset.si) : -1;
     const picked = c && si >= 0
-      ? pickStoreFromCandidate(c, orderCandidateStores(c, sortPref)[si])
+      ? pickStoreFromCandidate(c, orderCandidateStores(c, pref)[si])
       : c;
     if (picked && pickCandidate(it, picked, learned(), BRAND_KEYS)) {
       expandedChoosers.delete(id);
@@ -1244,22 +1249,23 @@ function itemOfferCandidates(it) {
   if (lp === 'none') return [];
   const raw = it?.offer?.candidates;
   if (!Array.isArray(raw) || !raw.length) return [];
-  return sortCandidates(raw, learned(), sortPref);
+  return sortCandidates(raw, learned(), sortPrefAt(lp));
 }
 
 function getBrandSheetGroups(it) {
   const lp = itemPlace(it);
   if (lp === 'none') return [];
+  const pref = sortPrefAt(lp);
   const offerCands = itemOfferCandidates(it);
   if (lp.country === 'hu') {
     const catalogMatches = matchCatalogProducts(huCatalog, it.hu || it.de || '', WORD_EXCLUSIONS);
     const products = offerCands.length
       ? enrichProductsWithCandidates(catalogMatches, offerCands, learned())
       : catalogMatches;
-    return groupProductsByBrand(products, offerCands.length ? { sortPref } : {});
+    return groupProductsByBrand(products, offerCands.length ? { sortPref: pref } : {});
   }
-  const products = candidatesToProducts(it, offerCands.length ? offerCands : activeCandidates(it, sortPref));
-  return groupProductsByBrand(products, offerCands.length ? { sortPref } : {});
+  const products = candidatesToProducts(it, offerCands.length ? offerCands : activeCandidates(it, pref));
+  return groupProductsByBrand(products, offerCands.length ? { sortPref: pref } : {});
 }
 
 function applyBrandSheetPick(it, pick) {
@@ -1277,7 +1283,7 @@ function applyBrandSheetPick(it, pick) {
 function applyBrandSheetCandidatePick(it, cand, storeIndex = -1) {
   if (!it || !cand) return;
   const picked = storeIndex >= 0
-    ? pickStoreFromCandidate(cand, orderCandidateStores(cand, sortPref)[storeIndex])
+    ? pickStoreFromCandidate(cand, orderCandidateStores(cand, sortPrefAt(itemPlace(it)))[storeIndex])
     : cand;
   if (!picked || !pickCandidate(it, picked, learned(), BRAND_KEYS)) return;
   expandedChoosers.delete(it.id);
@@ -1288,31 +1294,28 @@ function applyBrandSheetCandidatePick(it, cand, storeIndex = -1) {
   setStatus('Kiválasztva: ' + [it.brand, it.de || it.hu, picked.store].filter(Boolean).join(' · '));
 }
 
-function renderBrandSheetPrefBar(lp, offerCands) {
+function renderBrandSheetPrefBar(lp) {
   const bar = $('bsPrefBar');
   if (!bar) return;
   const show = lp !== 'none';
   bar.hidden = !show;
   if (!show) return;
-  $('bsPrefPrice').setAttribute('aria-pressed', String(sortPref.mode !== 'store'));
-  $('bsPrefStore').setAttribute('aria-pressed', String(sortPref.mode === 'store'));
-  const storeList = storesForPreference(lp.country, offerCands);
+  const pref = sortPrefAt(lp);
+  $('bsPrefPrice').setAttribute('aria-pressed', String(pref.mode !== 'store'));
+  $('bsPrefStore').setAttribute('aria-pressed', String(pref.mode === 'store'));
+  const storeList = storesForPreference(lp.country);
   const sel = $('bsPrefStoreSelect');
   sel.innerHTML = storeList.map((name) =>
-    '<option value="' + esc(name) + '"' + (name === sortPref.store ? ' selected' : '') + '>' + esc(name) + '</option>'
+    '<option value="' + esc(name) + '"' + (name === pref.store ? ' selected' : '') + '>' + esc(name) + '</option>'
   ).join('');
-  if (sortPref.mode === 'store' && !sortPref.store && storeList.length) {
-    sortPref = { mode: 'store', store: storeList[0] };
-    sel.value = storeList[0];
-    try { localStorage.setItem(LS_SORT_PREF, JSON.stringify(sortPref)); } catch { /* blocked */ }
-  }
-  $('bsPrefStoreWrap').hidden = sortPref.mode !== 'store';
+  $('bsPrefStoreWrap').hidden = pref.mode !== 'store';
 }
 
 function renderBrandSheet() {
   const it = brandSheetId ? items[brandSheetId] : null;
   if (!it) return;
   const lp = itemPlace(it);
+  const pref = sortPrefAt(lp);
   const isNone = lp === 'none';
   $('bsTitle').textContent = (it.hu || it.de || 'Tétel') + (isNone ? ' – típus / megjegyzés' : ' – márka és típus');
   const searchWrap = $('bsSearch').closest('.bs-search-wrap');
@@ -1333,7 +1336,7 @@ function renderBrandSheet() {
   }
   $('bsBrands').closest('.bs-sec').hidden = false;
   const offerCands = itemOfferCandidates(it);
-  renderBrandSheetPrefBar(lp, offerCands);
+  renderBrandSheetPrefBar(lp);
 
   const query = $('bsSearch').value.trim();
   if (query) {
@@ -1341,11 +1344,11 @@ function renderBrandSheet() {
     $('bsSearchResults').hidden = false;
     const pool = lp.country === 'hu'
       ? huCatalog
-      : candidatesToProducts(it, offerCands.length ? offerCands : activeCandidates(it, sortPref));
+      : candidatesToProducts(it, offerCands.length ? offerCands : activeCandidates(it, pref));
     const matches = searchBrandSheetCatalog(pool, query, {
       limit: BRAND_SEARCH_LIMIT + 1,
       candidates: offerCands,
-      sortPref: offerCands.length ? sortPref : null,
+      sortPref: offerCands.length ? pref : null,
       learned: learned(),
     });
     const hasMore = matches.length > BRAND_SEARCH_LIMIT;
@@ -1360,7 +1363,7 @@ function renderBrandSheet() {
     }
     $('bsResults').innerHTML = brandSheetSearchResults.map((r, i) => {
       if (r.candidate) {
-        return candidateCardHtml(r.candidate, i, lp, sortPref, { attr: 'data-bs-res-idx', storeAttr: 'data-bs-res-si' });
+        return candidateCardHtml(r.candidate, i, lp, pref, { attr: 'data-bs-res-idx', storeAttr: 'data-bs-res-si' });
       }
       const brandHtml = r.brand ? '<b>' + esc(r.brand) + '</b>' : '';
       const nameText = r.brand ? (r.label || r.name) : r.name;
@@ -1380,11 +1383,11 @@ function renderBrandSheet() {
   const offersSec = $('bsOffersSec');
   if (offerCands.length && !curBrandFold) {
     offersSec.hidden = false;
-    $('bsOffersLabel').textContent = sortPref.mode === 'store' && sortPref.store
-      ? 'Bolti ajánlatok (' + sortPref.store + ' előre)'
+    $('bsOffersLabel').textContent = pref.mode === 'store' && pref.store
+      ? 'Bolti ajánlatok (' + pref.store + ' előre)'
       : 'Bolti ajánlatok (legolcsóbb felül)';
     $('bsOffers').innerHTML = offerCands
-      .map((c, i) => candidateCardHtml(c, i, lp, sortPref, { attr: 'data-bs-offer-idx', storeAttr: 'data-bs-offer-si' }))
+      .map((c, i) => candidateCardHtml(c, i, lp, pref, { attr: 'data-bs-offer-idx', storeAttr: 'data-bs-offer-si' }))
       .join('');
   } else {
     offersSec.hidden = true;
@@ -1416,7 +1419,7 @@ function renderBrandSheet() {
     const curTypeFold = foldHu(it.type || '');
     let typeHtml = types.map((t, i) => {
       if (t.candidate) {
-        return candidateCardHtml(t.candidate, i, lp, sortPref, { attr: 'data-bs-type-idx', storeAttr: 'data-bs-type-si' });
+        return candidateCardHtml(t.candidate, i, lp, pref, { attr: 'data-bs-type-idx', storeAttr: 'data-bs-type-si' });
       }
       const sel = curTypeFold && foldHu(t.label) === curTypeFold;
       const text = t.quantity ? t.label + ' · ' + t.quantity : t.label;
@@ -1454,8 +1457,8 @@ for (const btn of [$('bsPrefPrice'), $('bsPrefStore')]) {
     const it = brandSheetId ? items[brandSheetId] : null;
     const lp = it ? itemPlace(it) : shoppingPlace;
     const country = lp && lp !== 'none' ? lp.country : shoppingPlace.country;
-    const storeList = storesForPreference(country, it ? itemOfferCandidates(it) : []);
-    const store = mode === 'store' ? (sortPref.store || storeList[0] || '') : sortPref.store;
+    const storeList = storesForPreference(country);
+    const store = mode === 'store' ? (sortPrefForCountry(sortPref, country).store || storeList[0] || '') : sortPref.store;
     saveSortPref({ mode, store });
   });
 }
@@ -1626,6 +1629,7 @@ function renderSuggest(inp = getActiveAddInput()) {
   const box = $('suggest');
   if (!inp || !inp.isConnected || q.length < 2) { box.hidden = true; box.innerHTML = ''; return; }
   const lp = activeAddPlace();
+  const pref = sortPrefAt(lp);
   const hits = ownItemTips(q, items, hist);
   let tips = [];
   let cands = [];
@@ -1636,7 +1640,7 @@ function renderSuggest(inp = getActiveAddInput()) {
     tips = dictionaryTips(q, lp.country);
     const st = typingCands.getState();
     const match = q.length >= 3 && st.text.toLowerCase() === q;
-    cands = match ? sortCandidates(st.candidates, learned(), sortPref) : [];
+    cands = match ? sortCandidates(st.candidates, learned(), pref) : [];
     matched = match && cands.length ? (st.matched || '') : '';
     pending = match && st.pending === true && navigator.onLine;
     catalogHits = lookupHuCatalog(huCatalog, q, lp.country);
@@ -1653,7 +1657,7 @@ function renderSuggest(inp = getActiveAddInput()) {
     getOwnMeta: (hit) => ownSuggestMeta(hit, lp),
   });
   box.innerHTML = renderSuggestHtml(model, {
-    renderCandidate: (c, i) => candidateCardHtml(c, i, lp, sortPref, { attr: 'data-cand', storeAttr: 'data-cand-si', showAdd: true }),
+    renderCandidate: (c, i) => candidateCardHtml(c, i, lp, pref, { attr: 'data-cand', storeAttr: 'data-cand-si', showAdd: true }),
   });
   box.hidden = model.hidden;
   if (!box.hidden) positionSuggest(inp);
@@ -1746,15 +1750,16 @@ $('suggest').addEventListener('click', (ev) => {
   const cbtn = ev.target.closest('button[data-cand]');
   if (cbtn) {
     const st = typingCands.getState();
-    const sorted = sortCandidates(st.candidates, learned(), sortPref);
+    const lp = listPlace(listById(lid));
+    const pref = sortPrefAt(lp);
+    const sorted = sortCandidates(st.candidates, learned(), pref);
     const base = sorted[Number(cbtn.dataset.cand)];
     if (!base) return;
     const si = cbtn.dataset.candSi !== undefined ? Number(cbtn.dataset.candSi) : -1;
-    const c = si >= 0 ? pickStoreFromCandidate(base, orderCandidateStores(base, sortPref)[si]) : base;
+    const c = si >= 0 ? pickStoreFromCandidate(base, orderCandidateStores(base, pref)[si]) : base;
     if (!c) return;
     const it = addWithCandidate(inp?.value || '', c, { id: uid(), learned: learned(), keys: BRAND_KEYS, candidates: sorted, matched: st.matched });
     it.list = lid;
-    const lp = listPlace(listById(lid));
     if (lp !== 'none') it.offerPlace = placeKey(lp);
     items[it.id] = it;
     queueItemSync(it);
@@ -1865,7 +1870,7 @@ function openEditor(id, d = null) {
   if (id && it.recogSrc) lines.push('Felismerés: ' + esc(it.recogSrc) + ' <span class="est">(javaslat, javítható)</span>');
   if (id && it.alts?.length) lines.push('Más javaslat: ' + it.alts.map((c, i) => '<button type="button" class="ghost take alt" data-i="' + i + '">' + esc(c.hu || c.de) + (c.brand ? ' · ' + esc(c.brand) : '') + '</button>').join(' '));
   const of = id && lp !== 'none' ? it.offer : null;
-  const edCands = of?.candidates?.length ? sortCandidates(of.candidates, learned(), sortPref) : [];
+  const edCands = of?.candidates?.length ? sortCandidates(of.candidates, learned(), sortPrefAt(lp)) : [];
   if (edCands.length) lines.push('Bolti ajánlatok (egységár szerint): ' + edCands.map((c, i) => '<button type="button" class="ghost take candpick" data-i="' + i + '">' + esc(c.store + shopScope(c) + ': ' + candidateTitle(c) + ' · ' + eur(c.price, lp) + (c.unitPriceText ? ' (' + c.unitPriceText + ')' : '')) + '</button>').join(' '));
   if (of?.price) lines.push('Ár: <b>' + esc(priceText(of.price, false, lp)) + '</b>' + (of.price.base ? ' · ' + esc(of.price.base) : '') + ' <span class="note">(a bolti oldalról, ' + esc(of.price.date) + ')</span>');
   else if (of) lines.push('Ár: nem találtam <span class="note">(ellenőrizve ' + esc(String(of.checked || '').slice(0, 10)) + ')</span>');
@@ -2117,13 +2122,13 @@ async function withRecognitionTimeout(work, ms = RECOG_TIMEOUT_MS) {
 }
 
 const needsRecog = (it) => navigator.onLine && (needsPhotoRecovery(it) ||
-  (it.recog === 'pending' && !it.hu && !it.de && Date.now() - (it.recogTry || 0) > (it.recogTry ? RECOG_RETRY_MS : 0)));
+  (it.recog === 'pending' && !it.hu && !it.de && it.nameSource !== 'manual' && Date.now() - (it.recogTry || 0) > (it.recogTry ? RECOG_RETRY_MS : 0)));
 async function kickRecognize() {
   if (recognizing) return;
   recognizing = true; setNet();
   try {
     for (;;) {
-      const it = Object.values(items).filter(needsRecog).sort((a, b) => (b.order || 0) - (a.order || 0))[0];
+      let it = Object.values(items).filter(needsRecog).sort((a, b) => (b.order || 0) - (a.order || 0))[0];
       if (!it) break;
       if (needsPhotoRecovery(it)) {
         it.recog = 'pending';
@@ -2131,7 +2136,16 @@ async function kickRecognize() {
         delete it.aiDone;
         delete it.offDone;
       }
-      it.recogTry = Date.now(); persist();
+      const { id } = it;
+      const photoUrl = photoUrls[id];
+      const attemptedAt = Date.now();
+      it.recogTry = attemptedAt;
+      persist();
+      const currentAttempt = () => {
+        const row = items[id];
+        return row?.recog === 'pending' && row.recogTry === attemptedAt &&
+          !row.hu && !row.de && row.nameSource !== 'manual' && photoUrls[id] === photoUrl ? row : null;
+      };
       const patch = {};
       let error = '';
       let missingPhoto = false;
@@ -2151,7 +2165,8 @@ async function kickRecognize() {
         }
       }
       let alts = null;
-      if (items[it.id] !== it || it.hu || it.de) continue;
+      it = currentAttempt();
+      if (!it) continue;
       if (it.photo && !it.aiDone) {
         if (!ai.configured()) {
           error = 'Nincs képfelismerési kulcs';
@@ -2184,7 +2199,8 @@ async function kickRecognize() {
         }
       }
       // A late response cannot overwrite a manual name or resurrect a deleted item.
-      if (items[it.id] !== it || it.hu || it.de) continue;
+      it = currentAttempt();
+      if (!it) continue;
       Object.assign(it, patch);
       relabel(it);
       if (alts?.length) it.alts = alts;
@@ -2438,7 +2454,7 @@ $('menuBtn').addEventListener('click', () => {
   updateAccountMenuUi();
   $('mPlaceSub').textContent = COUNTRIES[shoppingPlace.country].label + ' \u00b7 ' + shoppingPlace.place;
   $('mCurrencySub').textContent = PRICE_DISPLAY_LABELS[priceDisplay];
-  $('mSortPrefSub').textContent = sortPrefLabel(sortPref);
+  $('mSortPrefSub').textContent = sortPrefLabel(sortPrefAt(activeAddPlace()));
   $('mThemeSub').textContent = (themeMode === 'light' ? 'Világos' : 'Sötét') + ' · ' + (getAccent(themeAccent)?.name || '');
   $('mAiKeySub').textContent = keyStatusText(ai.configured());
   $('aiState').textContent = ai.configured() ? 'AI-segéd (gép): ellenőrzés…' : 'AI-segéd (gép): nincs beállítva';
@@ -2570,15 +2586,15 @@ function renderSortPrefDialog() {
   $('spStoreWrap').hidden = spDraftMode !== 'store';
 }
 function openSortPrefDialog() {
-  spDraftMode = sortPref.mode === 'store' ? 'store' : 'price';
-  const allCands = Object.values(items).flatMap((it) => Array.isArray(it?.offer?.candidates) ? it.offer.candidates : []);
   const lp = activeAddPlace();
   const country = lp && lp !== 'none' ? lp.country : shoppingPlace.country;
-  const storeList = storesForPreference(country, allCands);
+  const pref = sortPrefForCountry(sortPref, country);
+  spDraftMode = pref.mode;
+  const storeList = storesForPreference(country);
   $('spStore').innerHTML = storeList.map((name) =>
-    '<option value="' + esc(name) + '"' + (name === sortPref.store ? ' selected' : '') + '>' + esc(name) + '</option>'
+    '<option value="' + esc(name) + '"' + (name === pref.store ? ' selected' : '') + '>' + esc(name) + '</option>'
   ).join('');
-  if (sortPref.store && storeList.includes(sortPref.store)) $('spStore').value = sortPref.store;
+  if (pref.store && storeList.includes(pref.store)) $('spStore').value = pref.store;
   renderSortPrefDialog();
   $('sortPrefDialog').showModal();
 }
