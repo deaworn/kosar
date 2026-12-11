@@ -16,6 +16,7 @@ import { selectMissing } from './refresh.js';
 import { guessLang } from './lang.js';
 import { chosenVariant, shortName } from './variants.js';
 import { mergeOffer } from './offer-merge.js';
+import { legacyAutomaticOffer } from './exact-product.js';
 import { nameCheck } from './name-check.js';
 import { unitText } from './units.js';
 import { activeCandidates, addWithCandidate, candidateTitle, candidateUnitInfo, createTypingCandidates, dictionaryTips, orderCandidateStores, ownItemTips, pickCandidate, pickStoreFromCandidate, sortCandidates } from './candidates.js';
@@ -581,7 +582,7 @@ function metaHtml(it, cost) {
   else if (cost) {
     const count = normalizeCount(it.count);
     parts.push('<span class="price-estimate"><span class="price">' + pricePair(cost.min * count, lp, cost.max * count) +
-      '</span><span class="note">Termék még nincs kiválasztva</span></span>');
+      '</span><span class="note">' + (it.offer?.exactProduct ? 'Bolt még nincs kiválasztva' : 'Termék még nincs kiválasztva') + '</span></span>');
   }
   else if (it.offer?.locationUnavailable) parts.push('<span class="noprice">Ehhez a helyhez m\u00e9g nincs ellen\u0151rz\u00f6tt \u00e1rforr\u00e1s.</span>');
   else if (it.offer?.candidates?.length || it.offer?.variants?.length) parts.push('<span class="noprice">Nincs összehasonlítható ár</span>');
@@ -2264,6 +2265,15 @@ const needsOffer = (it) => itemPlace(it) !== 'none' && (it.hu || it.de) && !it.r
   Date.now() - (it.offerAsked || 0) > OFFER_POLL_MS;
 let offering = false;
 async function kickOffers() {
+  let removed = false;
+  for (const it of Object.values(items)) {
+    if (it.offer && legacyAutomaticOffer(it, itemPlace(it)?.country)) {
+      delete it.offer;
+      it.offerAsked = 0;
+      removed = true;
+    }
+  }
+  if (removed) { persist(); render(); }
   if (offering || !ai.configured() || !navigator.onLine) return;
   offering = true;
   let reached = true;
